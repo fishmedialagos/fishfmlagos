@@ -816,18 +816,25 @@ document.getElementById('copyBtn').addEventListener('click',function(){
 // Post's RSS feed when it opens, again every 15 minutes while it
 // stays open, when you come back to the app, when you open City
 // Life after a while, and any time you tap Refresh. Daily Post
-// doesn't send CORS headers, so the feed is read through public
-// relays — and they are flaky one by one (verified 27 Nov 2026:
-// codetabs answers 522, allorigins is intermittent, rss2json
-// works but its cache can lag hours behind, and Daily Post's
-// own Cloudflare cache holds the feed for 3 hours). So the app
-// now RACES the relays in parallel with a cache-busted feed
-// URL, takes the first FRESH answer, and refuses any answer
-// whose newest story is older than the headlines already on
-// the page — a stale relay can never drag the page backwards.
-// If every
-// route fails — offline, relay down — the headlines already on
-// the page (the saved snapshot) simply stay, and the bar says so.
+// doesn't send CORS headers (and its WordPress API is switched
+// off), so the feed is read through public relays — and they are
+// flaky one by one (re-verified 27 Nov 2026: codetabs is down
+// entirely — 522 even for example.com — so it was removed;
+// allorigins is intermittent 520/522 and slow; rss2json is fast
+// and reliable but its cache can lag ~2 hours behind; Daily
+// Post's own Cloudflare cache holds each feed URL for 3 hours).
+// So the app RACES several relays in parallel with a cache-busted
+// feed URL, fires a second wave of retries if the first wave
+// brings nothing fresh, and takes the freshest answer — a stale
+// relay can never drag the page backwards. IMPORTANT: a relay
+// that answers with stories no newer than the ones on screen
+// still proves the feed was REACHED — that is reported honestly
+// as "you're up to date", never as "couldn't update, check your
+// connection". That false network error was the bug reported on
+// 27 Nov: rss2json answered in under a second but was discarded
+// as stale, leaving success riding on slow, flaky allorigins
+// alone. Only when NO route answers at all does the bar say the
+// update couldn't get through — and the saved headlines stay.
 // ============================================================
 var FEED_SRC='https://dailypost.ng/feed/';
 var feedBusy=false, feedLastOk=0, feedLastTry=0;
@@ -900,9 +907,17 @@ function parseFeedJson(text){
   if(!items.length)throw new Error('no items');
   return items;
 }
+function parseFeedWrapped(text){
+  // allorigins /get wraps the feed: {contents:"<rss…>", status:{…}}
+  var data=JSON.parse(text);
+  if(!data||typeof data.contents!=='string'||!data.contents)throw new Error('no contents');
+  return parseFeed(data.contents);
+}
 function fetchFeedVia(url){
   var ctrl=window.AbortController?new AbortController():null;
-  var to=ctrl?setTimeout(function(){try{ctrl.abort();}catch(e){}},14000):null;
+  // 24s per route: allorigins alone took 7–20s in testing, and a
+  // phone on slow mobile data needs more headroom than 14s.
+  var to=ctrl?setTimeout(function(){try{ctrl.abort();}catch(e){}},24000):null;
   function done(){ if(to)clearTimeout(to); }
   return fetch(url,{cache:'no-store',signal:ctrl?ctrl.signal:undefined}).then(function(r){
     done();
@@ -916,63 +931,112 @@ function refreshFeed(manual){
   var btn=document.getElementById('feedRefresh');
   if(btn){btn.disabled=true;btn.innerHTML='<span class="spin">↻</span> Updating…';}
   setFeedStatus('live','Updating from Daily Post…');
-  // Race every route IN PARALLEL — the old code tried them one by
-  // one, so one dead relay (20s timeout each) blocked the update
-  // for up to a minute and the page looked frozen on old news.
-  // The feed URL carries a unique ?xf= so Daily Post's 3-hour
-  // Cloudflare cache and the relays' caches are bypassed and the
-  // origin is asked for the feed as it is right now.
-  var bust=Date.now();
-  var bustedFeed=FEED_SRC+'?xf='+bust;
-  var routes=[
-    {url:'https://api.allorigins.win/raw?url='+encodeURIComponent(bustedFeed),json:false},
-    {url:'https://api.rss2json.com/v1/api.json?rss_url='+encodeURIComponent(FEED_SRC)+'&count=10&_='+bust,json:true},
-    {url:'https://api.codetabs.com/v1/proxy?quest='+encodeURIComponent(bustedFeed),json:false},
-    {url:'https://api.allorigins.win/raw?url='+encodeURIComponent(FEED_SRC)+'&_='+bust,json:false}
-  ];
-  var settled=0, best=null, finished=false;
+  // Race the relays IN PARALLEL, in two waves. The feed URL
+  // carries a unique ?xf= so Daily Post's 3-hour Cloudflare cache
+  // and the relays' caches are bypassed where possible. Three
+  // outcomes are kept apart — the old code merged the first two
+  // and cried "check your connection" on a healthy connection:
+  //  1. FRESHER stories than the page shows → swap them in.
+  //  2. Feed REACHED but nothing newer (Daily Post hasn't
+  //     published more yet, or the answering relay's cache lags
+  //     behind the page) → "you're up to date", NOT an error.
+  //  3. NO route answered at all → only then, a failure message.
+  var st={finished:false,settled:0,total:0,contact:false,bestFresh:null,bestAny:null,wave2:false,graceTimer:null};
   function newestOf(items){var m=0;for(var i=0;i<items.length;i++){var t=Date.parse(items[i].date);if(!isNaN(t)&&t>m)m=t;}return m;}
   function failStatus(){
     if(feedLastOk){
-      setFeedStatus('saved','Couldn’t refresh just now — showing the headlines saved at '+feedTimeStr(new Date(feedLastOk))+'. Tap Refresh to try again.');
+      setFeedStatus('saved','Couldn’t refresh just now — showing the headlines last confirmed at '+feedTimeStr(new Date(feedLastOk))+'. Tap Refresh to try again.');
     }else{
       setFeedStatus('saved','Couldn’t reach Daily Post just now — showing saved headlines from 27 Nov 2026. Tap Refresh to try again.');
     }
   }
   function finish(){
-    if(finished)return; finished=true;
+    if(st.finished)return; st.finished=true;
+    if(st.graceTimer){clearTimeout(st.graceTimer);st.graceTimer=null;}
     feedBusy=false;
     if(btn){btn.disabled=false;btn.textContent='↻ Refresh';}
-    if(best){
-      if(!renderFeedItems(best.items)){ failStatus(); return; }
-      feedLastOk=Date.now(); currentNewest=best.newest;
-      setFeedStatus('live','● Live from Daily Post — updated '+feedTimeStr(new Date())+'. Refreshes itself every 15 minutes.');
-      if(manual)toast('Daily Post headlines updated ✓');
+    if(st.bestFresh){
+      var wasNewer=st.bestFresh.newest>currentNewest;
+      if(!renderFeedItems(st.bestFresh.items)){ failStatus(); return; }
+      feedLastOk=Date.now(); currentNewest=st.bestFresh.newest;
+      if(wasNewer){
+        setFeedStatus('live','● Live from Daily Post — updated '+feedTimeStr(new Date())+'. Refreshes itself every 15 minutes.');
+        if(manual)toast('Daily Post headlines updated ✓');
+      }else{
+        setFeedStatus('live','● You’re up to date — Daily Post hasn’t published anything newer yet. Checked '+feedTimeStr(new Date())+'.');
+        if(manual)toast('You’re up to date ✓');
+      }
+    }else if(st.contact){
+      // We reached the feed — it simply has nothing newer than
+      // the headlines already on screen. Say exactly that.
+      feedLastOk=Date.now();
+      if(st.bestAny&&st.bestAny.newest>=currentNewest-60000){
+        setFeedStatus('live','● You’re up to date — Daily Post hasn’t published anything newer yet. Checked '+feedTimeStr(new Date())+'.');
+        if(manual)toast('You’re up to date ✓');
+      }else{
+        setFeedStatus('live','● Checked '+feedTimeStr(new Date())+' — the news feed is running a little behind, so you’re still seeing the newest headlines available.');
+        if(manual)toast('Checked — no newer headlines yet');
+      }
     }else{
       failStatus();
       if(manual)toast('Couldn’t update — check your connection');
     }
   }
   function consider(items){
-    if(finished)return;
+    if(st.finished||!items||!items.length)return;
+    st.contact=true; // a relay answered with real stories — the network works
     var n=newestOf(items);
-    // A relay serving stories OLDER than the ones already on the
-    // page (rss2json's cache lagged ~2 hours behind in testing)
-    // is ignored — the page never goes backwards.
-    if(n&&n<currentNewest-60000)return;
-    if(!best||n>best.newest)best={items:items,newest:n||currentNewest};
-    // Fresh enough (newest story under 45 minutes old): use it
-    // straight away instead of waiting on slower relays.
-    if(n&&Date.now()-n<45*60*1000)finish();
+    if(!st.bestAny||n>st.bestAny.newest)st.bestAny={items:items,newest:n};
+    // Older than the page (a lagging relay cache) never replaces
+    // what's on screen — but it still counted as contact above.
+    if(n<currentNewest-60000)return;
+    if(!st.bestFresh||n>st.bestFresh.newest)st.bestFresh={items:items,newest:n};
+    if(n>currentNewest){ finish(); return; } // genuinely newer — use it at once
+    // Same top stories as the page: give slower routes a short
+    // grace to beat it with something fresher, then wrap up.
+    if(!st.graceTimer)st.graceTimer=setTimeout(finish,6000);
   }
-  routes.forEach(function(r){
-    fetchFeedVia(r.url).then(function(body){
-      return r.json?parseFeedJson(body):parseFeed(body);
-    }).then(function(items){ consider(items); })
-    .catch(function(){})
-    .then(function(){ settled++; if(settled>=routes.length)finish(); });
-  });
-  setTimeout(finish,16000); // hard cap — the bar never spins forever
+  function launch(routes){
+    st.total+=routes.length;
+    routes.forEach(function(r){
+      fetchFeedVia(r.url).then(function(body){
+        if(r.json)return parseFeedJson(body);
+        if(r.get)return parseFeedWrapped(body);
+        return parseFeed(body);
+      }).then(function(items){ consider(items); })
+      .catch(function(){})
+      .then(function(){ st.settled++; if(st.settled>=st.total&&(st.contact||st.wave2))finish(); });
+    });
+  }
+  function wave1(){
+    var bust=Date.now();
+    var bustedFeed=FEED_SRC+'?xf='+bust;
+    launch([
+      {url:'https://api.rss2json.com/v1/api.json?rss_url='+encodeURIComponent(FEED_SRC)+'&count=10&_='+bust,json:true},
+      {url:'https://api.allorigins.win/raw?url='+encodeURIComponent(bustedFeed)},
+      {url:'https://api.allorigins.win/raw?url='+encodeURIComponent(FEED_SRC)+'&_='+bust},
+      {url:'https://api.allorigins.win/get?url='+encodeURIComponent(bustedFeed),get:true},
+      {url:'https://api.cors.lol/?url='+encodeURIComponent(bustedFeed)}
+    ]);
+  }
+  function wave2(){
+    if(st.finished||st.wave2)return;
+    st.wave2=true;
+    // Fresh cache-bust values: a new URL is a new cache key at
+    // every hop, which is often all it takes to get past a
+    // transient 520/522 from the first attempt.
+    var bust=Date.now();
+    var bustedFeed=FEED_SRC+'?xf='+bust;
+    launch([
+      {url:'https://api.allorigins.win/raw?url='+encodeURIComponent(bustedFeed)},
+      {url:'https://api.allorigins.win/get?url='+encodeURIComponent(FEED_SRC)+'&_='+bust,get:true},
+      {url:'https://api.rss2json.com/v1/api.json?rss_url='+encodeURIComponent(FEED_SRC)+'&count=10&_='+bust,json:true}
+    ]);
+    if(st.settled>=st.total)finish();
+  }
+  wave1();
+  setTimeout(wave2,10000);   // second wave if wave 1 brought nothing fresh
+  setTimeout(finish,45000);  // hard cap — the bar never spins forever
 }
 var feedBtn=document.getElementById('feedRefresh');
 if(feedBtn)feedBtn.addEventListener('click',function(){refreshFeed(true);});
